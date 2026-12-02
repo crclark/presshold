@@ -281,6 +281,25 @@ fn layer_shell_position(
     // Each character box ≈ 62 px wide plus 16 px total padding; height ≈ 80 px.
     let est_w = n_accents as i32 * 62 + 16;
     let est_h = 80;
+
+    if let Some(focus) = crate::sway::focused_window() {
+        let monitor = WidgetExt::display(window)
+            .monitors()
+            .into_iter()
+            .flatten()
+            .filter_map(|obj| obj.downcast::<gtk4::gdk::Monitor>().ok())
+            .find(|monitor| monitor.connector().as_deref() == Some(focus.output_name.as_str()));
+        if let Some(monitor) = monitor {
+            let (x, y) = focus.popup_margins(est_w, est_h);
+            window.set_monitor(Some(&monitor));
+            window.set_exclusive_zone(-1);
+            window.set_margin(Edge::Left, x);
+            window.set_margin(Edge::Top, y);
+            debug!("Sway popup on {} at output margins ({x},{y})", focus.output_name);
+            return true;
+        }
+    }
+
     let x = (cursor_x - est_w / 2).max(0);
     // Show below cursor; flip above if it would go off the bottom of the monitor.
     let monitor_bottom = gtk4::gdk::Display::default()

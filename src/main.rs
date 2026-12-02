@@ -3,6 +3,8 @@ mod detector;
 mod injector;
 mod keyboard;
 mod popup;
+#[cfg(feature = "layer-shell")]
+mod sway;
 
 use anyhow::{Context, Result};
 use detector::Session;
@@ -146,7 +148,7 @@ impl Daemon {
                     // First autorepeat = held long enough → show popup
                     let variants = accents::variants(base_char).unwrap();
                     let (cx, cy) = cursor_pos();
-                    info!("Showing popup for {base_char:?} at ({cx},{cy})");
+                    info!("Showing popup for {base_char:?}");
                     self.popup = Some(Popup::new(base_char, variants, cx, cy));
                     self.state = State::PopupActive {
                         trigger_key: pending_key,

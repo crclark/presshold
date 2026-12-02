@@ -16,6 +16,8 @@ glib     = "0.21"
 log      = "0.4"
 env_logger = "0.11"
 anyhow   = "1"
+serde      = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
 
 # Proper Wayland layer-shell popup positioning (requires libgtk4-layer-shell).
 # Disable with: cargo build --no-default-features
@@ -25,4 +27,4 @@ optional = true
 
 [features]
 default     = ["layer-shell"]
-layer-shell = ["dep:gtk4-layer-shell"]
+layer-shell = ["dep:gtk4-layer-shell", "dep:serde", "dep:serde_json"]
