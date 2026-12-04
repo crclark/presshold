@@ -37,7 +37,13 @@ pub fn inject(ch: char, session: &Session) -> bool {
 }
 
 fn try_wtype(s: &str) -> bool {
-    match Command::new("wtype").arg(s).status() {
+    // An unmatched Escape release reserves wtype 0.4's first keycode, so
+    // applications don't receive the character on the physical Escape key.
+    // Wait for the focused client to receive the virtual keyboard's keymap.
+    match Command::new("wtype")
+        .args(["-p", "Escape", "-s", "50", "--", s])
+        .status()
+    {
         Ok(st) if st.success() => true,
         Ok(st) => {
             debug!("wtype exited with {st}");
