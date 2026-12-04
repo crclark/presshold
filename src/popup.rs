@@ -47,8 +47,7 @@ pub struct Popup {
 impl Popup {
     /// Create and show the accent popup.
     ///
-    /// The popup does **not** steal keyboard focus so that xdotool / wtype
-    /// still delivers characters to the previously focused window.
+    /// A layer-shell popup leaves keyboard focus in the application.
     /// `base_char` is shown as item #1 (index 0); `accents` follow as #2, #3 …
     pub fn new(base_char: char, accents: &[char], cursor_x: i32, cursor_y: i32) -> Self {
         // ── CSS ──────────────────────────────────────────────────────────────
@@ -137,6 +136,18 @@ impl Popup {
         window.set_visible(true); // show without focus request
 
         Self { window, items, selected: 0 }
+    }
+
+    pub fn leaves_focus_in_app(&self) -> bool {
+        #[cfg(feature = "layer-shell")]
+        {
+            use gtk4_layer_shell::{KeyboardMode, LayerShell};
+            self.window.is_layer_window() && self.window.keyboard_mode() == KeyboardMode::None
+        }
+        #[cfg(not(feature = "layer-shell"))]
+        {
+            false
+        }
     }
 
     pub fn set_selected(&mut self, idx: usize) {

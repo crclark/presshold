@@ -305,24 +305,19 @@ impl Daemon {
                 .contains("gnome")
     }
 
-    /// Inject the chosen character and tear down the popup immediately.
+    /// Close the popup and insert the chosen character.
     fn confirm(&mut self, ch: char) {
-        if let Some(p) = self.popup.take() {
-            p.close();
-        }
         self.state = State::Idle;
-        let session = self.session.clone();
-        if self.is_gnome_wayland() {
-            let vdev = Rc::clone(&self.vdev);
-            glib::timeout_add_local(Duration::from_millis(80), move || {
-                inject_via_unicode_input(ch, &vdev);
-                ControlFlow::Break
-            });
+        let popup = self.popup.take();
+        let leaves_focus_in_app = popup.as_ref().is_some_and(Popup::leaves_focus_in_app);
+        if let Some(popup) = popup {
+            popup.close();
+        }
+        let inject = self.selection_injector(ch);
+        if leaves_focus_in_app {
+            inject();
         } else {
-            glib::timeout_add_local(Duration::from_millis(80), move || {
-                injector::inject(ch, &session);
-                ControlFlow::Break
-            });
+            glib::timeout_add_local_once(Duration::from_millis(80), inject);
         }
     }
 
@@ -331,26 +326,30 @@ impl Daemon {
     fn confirm_flash(&mut self, ch: char) {
         self.state = State::Idle;
         if let Some(popup) = self.popup.take() {
-            let session = self.session.clone();
-            let gnome_wayland = self.is_gnome_wayland();
-            let vdev = Rc::clone(&self.vdev);
-            let mut popup_slot = Some(popup);
-            glib::timeout_add_local(Duration::from_millis(100), move || {
-                if let Some(p) = popup_slot.take() {
-                    p.close();
-                }
-                let session = session.clone();
-                let vdev = Rc::clone(&vdev);
-                glib::timeout_add_local(Duration::from_millis(80), move || {
-                    if gnome_wayland {
-                        inject_via_unicode_input(ch, &vdev);
-                    } else {
-                        injector::inject(ch, &session);
-                    }
-                    ControlFlow::Break
+            let inject = self.selection_injector(ch);
+            if popup.leaves_focus_in_app() {
+                // Insert before the daemon can forward any more keystrokes.
+                inject();
+                glib::timeout_add_local_once(Duration::from_millis(100), move || popup.close());
+            } else {
+                glib::timeout_add_local_once(Duration::from_millis(100), move || {
+                    popup.close();
+                    glib::timeout_add_local_once(Duration::from_millis(80), inject);
                 });
-                ControlFlow::Break
-            });
+            }
+        }
+    }
+
+    fn selection_injector(&self, ch: char) -> impl FnOnce() + 'static {
+        let session = self.session.clone();
+        let gnome_wayland = self.is_gnome_wayland();
+        let vdev = Rc::clone(&self.vdev);
+        move || {
+            if gnome_wayland {
+                inject_via_unicode_input(ch, &vdev);
+            } else {
+                injector::inject(ch, &session);
+            }
         }
     }
 }
