@@ -26,11 +26,18 @@ use std::time::Duration;
 // State machine
 // ─────────────────────────────────────────────────────────────────────────────
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Debug)]
+struct PendingKey {
+    key: Key,
+    base_char: char,
+    shift_releases: Vec<InputEvent>,
+}
+
+#[derive(Debug)]
 enum State {
     Idle,
     /// A letter with accent variants was pressed; waiting to see if it is held.
-    Pending { key: Key, base_char: char },
+    Pending(PendingKey),
     /// The key was held long enough; the popup is visible.
     PopupActive {
         trigger_key: Key,
@@ -49,7 +56,8 @@ struct Daemon {
     vdev:    Rc<RefCell<VirtualDevice>>,
     popup:   Option<Popup>,
     session: Session,
-    shift:   bool,
+    left_shift: bool,
+    right_shift: bool,
     caps:    bool,
 }
 
@@ -60,7 +68,8 @@ impl Daemon {
             vdev: Rc::new(RefCell::new(vdev)),
             popup: None,
             session,
-            shift: false,
+            left_shift: false,
+            right_shift: false,
             caps: false,
         }
     }
@@ -73,9 +82,8 @@ impl Daemon {
         // Track modifier state so we know the effective character of a keypress.
         if is_key {
             match Key::new(event.code()) {
-                Key::KEY_LEFTSHIFT | Key::KEY_RIGHTSHIFT => {
-                    self.shift = event.value() != 0;
-                }
+                Key::KEY_LEFTSHIFT => self.left_shift = event.value() != 0,
+                Key::KEY_RIGHTSHIFT => self.right_shift = event.value() != 0,
                 Key::KEY_CAPSLOCK if event.value() == 1 => {
                     self.caps = !self.caps;
                 }
@@ -92,9 +100,7 @@ impl Daemon {
                 self.handle_idle(event);
                 None
             }
-            State::Pending { key, base_char } => {
-                self.handle_pending(event, key, base_char)
-            }
+            State::Pending(pending) => self.handle_pending(event, pending),
             State::PopupActive { trigger_key, base_char, accents, selected } => {
                 self.handle_popup(event, trigger_key, base_char, accents, selected)
             }
@@ -116,10 +122,15 @@ impl Daemon {
         // Key-down for a letter that has accent variants?  Enter Pending.
         if event.event_type() == EventType::KEY && event.value() == 1 {
             let key = Key::new(event.code());
-            if let Some(ch) = keyboard::key_to_char(key, self.shift, self.caps) {
+            let shift = self.left_shift || self.right_shift;
+            if let Some(ch) = keyboard::key_to_char(key, shift, self.caps) {
                 if accents::has_variants(ch) {
                     debug!("Pending: {ch:?}");
-                    self.state = State::Pending { key, base_char: ch };
+                    self.state = State::Pending(PendingKey {
+                        key,
+                        base_char: ch,
+                        shift_releases: Vec::new(),
+                    });
                     return; // do NOT pass through yet
                 }
             }
@@ -130,55 +141,57 @@ impl Daemon {
     // ── Pending ───────────────────────────────────────────────────────────────
 
     /// Returns `Some(event)` if the event should be re-processed in Idle.
-    fn handle_pending(
-        &mut self,
-        event: InputEvent,
-        pending_key: Key,
-        base_char: char,
-    ) -> Option<InputEvent> {
-        if event.event_type() == EventType::KEY && Key::new(event.code()) == pending_key {
-            match event.value() {
-                0 => {
-                    // Released before autorepeat → was a normal tap, passthrough both
-                    self.emit_key(pending_key, 1); // the key-down we held back
-                    self.passthrough(event);       // key-up
-                    self.state = State::Idle;
-                }
-                2 => {
-                    // First autorepeat = held long enough → show popup
-                    let variants = accents::variants(base_char).unwrap();
-                    let (cx, cy) = cursor_pos();
-                    info!("Showing popup for {base_char:?}");
-                    self.popup = Some(Popup::new(base_char, variants, cx, cy));
-                    self.state = State::PopupActive {
-                        trigger_key: pending_key,
-                        base_char,
-                        accents: variants,
-                        selected: 0,
-                    };
-                }
-                _ => {
-                    // Another event for the same key. Keep pending.
-                    self.state = State::Pending { key: pending_key, base_char };
-                }
-            }
-            return None;
-        }
-
+    fn handle_pending(&mut self, event: InputEvent, mut pending: PendingKey) -> Option<InputEvent> {
         // Non-KEY events (EV_SYN, EV_MSC, EV_LED, …) arrive between every key
         // event.  They must not break hold detection. Pass them through and
         // stay in Pending.
         if event.event_type() != EventType::KEY {
-            self.state = State::Pending { key: pending_key, base_char };
+            self.state = State::Pending(pending);
             self.passthrough(event);
             return None;
         }
 
-        // A different *key* arrived while pending.
-        // Flush the buffered key-down, then re-process the new event in Idle.
-        self.emit_key(pending_key, 1);
-        self.state = State::Idle;
-        Some(event)
+        let key = Key::new(event.code());
+        let value = event.value();
+        if value == 0 && matches!(key, Key::KEY_LEFTSHIFT | Key::KEY_RIGHTSHIFT) {
+            // If this turns out to be a tap, the app needs the letter down
+            // before Shift goes up so it types the original case.
+            pending.shift_releases.push(event);
+            self.state = State::Pending(pending);
+            return None;
+        }
+        if key == pending.key && !matches!(value, 0 | 2) {
+            self.state = State::Pending(pending);
+            return None;
+        }
+
+        let held = key == pending.key && value == 2;
+        if !held {
+            self.emit_key(pending.key, 1);
+        }
+        for release in pending.shift_releases {
+            self.passthrough(release);
+        }
+
+        if held {
+            let base_char = pending.base_char;
+            let variants = accents::variants(base_char).unwrap();
+            let (cx, cy) = cursor_pos();
+            info!("Showing popup for {base_char:?}");
+            self.popup = Some(Popup::new(base_char, variants, cx, cy));
+            self.state = State::PopupActive {
+                trigger_key: key,
+                base_char,
+                accents: variants,
+                selected: 0,
+            };
+        } else if key == pending.key {
+            self.passthrough(event);
+        } else {
+            // Reprocess a different key after flushing the buffered key-down.
+            return Some(event);
+        }
+        None
     }
 
     // ── PopupActive ──────────────────────────────────────────────────────────
@@ -201,14 +214,12 @@ impl Daemon {
         let key   = Key::new(event.code());
         let value = event.value();
 
-        // Release of the trigger key → keep popup open (macOS-style: release doesn't confirm).
-        if key == trigger_key && value == 0 {
-            self.state = State::PopupActive { trigger_key, base_char, accents, selected };
-            return None;
-        }
-
-        // Only react on key-down from here on.
+        // Shift went down before the popup opened, so the virtual keyboard
+        // needs the corresponding release while the popup stays open.
         if value != 1 {
+            if value == 0 && matches!(key, Key::KEY_LEFTSHIFT | Key::KEY_RIGHTSHIFT) {
+                self.passthrough(event);
+            }
             self.state = State::PopupActive { trigger_key, base_char, accents, selected };
             return None;
         }
@@ -258,10 +269,7 @@ impl Daemon {
         }
 
         // Same letter again → cycle through accents
-        let same_letter = keyboard::key_to_char(key, self.shift, self.caps)
-            .map(|c| c.to_ascii_lowercase() == base_char.to_ascii_lowercase())
-            .unwrap_or(false);
-        if same_letter {
+        if key == trigger_key {
             selected = (selected + 1) % (1 + accents.len());
             self.update_selection(selected);
             self.state = State::PopupActive { trigger_key, base_char, accents, selected };
